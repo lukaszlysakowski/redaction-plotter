@@ -658,9 +658,10 @@ function drawTitle() {
   const xShift = (width - totalW) / 2;
 
   const { strokes } = layoutTitleStrokes(text, capPx, baseline);
-  const TITLE_COLOR = '#aaaaaa';
+  const TITLE_COLOR = '#aaaaaa';        // pen pass in the SVG: the plot pop-ups find the title by it
+  const TITLE_SCREEN_COLOR = '#222222'; // how it looks on screen
 
-  stroke(TITLE_COLOR);
+  stroke(TITLE_SCREEN_COLOR);
   strokeWeight(1);
   noFill();
 
