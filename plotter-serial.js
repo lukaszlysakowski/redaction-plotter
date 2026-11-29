@@ -48,8 +48,8 @@
     // EBB servo: SC,4 = SP,0 (pen down), SC,5 = SP,1 (pen up)
     // Units: 7500 + (28000-7500) * pct/100  (EBB timer steps, ~1.2 μs each)
     // Matches axicli settings: pen_pos_up=60, pen_pos_down=0
-    penUpSC:    19800,    // SC,5 value → SP,1 pen-up position (60%)
-    penDownSC:  7500,     // SC,4 value → SP,0 pen-down position (0%)
+    penUpSC:    7500,     // SC,5 value → SP,1 pen-up position
+    penDownSC:  19800,    // SC,4 value → SP,0 pen-down position
     penUpDur:   500,      // ms for SP lift
     penDownDur: 500,      // ms for SP lower
     speed:      20,       // % of max speed
