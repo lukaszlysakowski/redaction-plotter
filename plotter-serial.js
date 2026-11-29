@@ -50,9 +50,9 @@
     // Matches axicli settings: pen_pos_up=60, pen_pos_down=0
     penUpSC:    7500,     // SC,5 value → SP,1 pen-up position
     penDownSC:  19800,    // SC,4 value → SP,0 pen-down position
-    penServoRate: 200,    // SC,10 rate units per 24ms (0=instant; 200≈1.5s full swing)
-    penUpDur:   1600,     // ms sleep after SP lift (must exceed servo travel time)
-    penDownDur: 1600,     // ms sleep after SP lower
+    penServoRate: 300,    // SC,10 rate units per 24ms (0=instant; 300≈1s full swing)
+    penUpDur:   1000,     // ms sleep after SP lift (must exceed servo travel time)
+    penDownDur: 1000,     // ms sleep after SP lower
     speed:      20,       // % of max speed
     accel:      50,
   };
