@@ -50,8 +50,9 @@
     // Matches axicli settings: pen_pos_up=60, pen_pos_down=0
     penUpSC:    7500,     // SC,5 value → SP,1 pen-up position
     penDownSC:  19800,    // SC,4 value → SP,0 pen-down position
-    penUpDur:   500,      // ms for SP lift
-    penDownDur: 500,      // ms for SP lower
+    penServoRate: 400,    // SC,10 rate units per 24ms (0=instant; 400≈750ms full swing)
+    penUpDur:   800,      // ms sleep after SP lift (must exceed servo travel time)
+    penDownDur: 800,      // ms sleep after SP lower
     speed:      20,       // % of max speed
     accel:      50,
   };
@@ -468,7 +469,7 @@
   async function configureEBBServo() {
     await sendEBB(`SC,4,${EBB.penDownSC}\r`);  // pen-down servo position
     await sendEBB(`SC,5,${EBB.penUpSC}\r`);    // pen-up servo position
-    await sendEBB('SC,10,0\r');                 // rate = immediate
+    await sendEBB(`SC,10,${EBB.penServoRate}\r`); // servo rate (0=instant)
   }
 
   async function sendEBB(cmd) {
