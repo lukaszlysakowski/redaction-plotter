@@ -45,8 +45,13 @@
   //   2032 steps/inch = 80 steps/mm per axis; CoreXY: motor1 = X+Y, motor2 = X-Y
   const EBB = {
     stepsPerMm: 80,       // steps per mm on each axis
-    penUpPos:   65,       // servo value for pen up (0–100 scale)
-    penDownPos: 25,       // servo value for pen down
+    // EBB servo: SC,4 = SP,0 (pen down), SC,5 = SP,1 (pen up)
+    // Units: 7500 + (28000-7500) * pct/100  (EBB timer steps, ~1.2 μs each)
+    // Matches axicli settings: pen_pos_up=60, pen_pos_down=0
+    penUpSC:    19800,    // SC,5 value → SP,1 pen-up position (60%)
+    penDownSC:  7500,     // SC,4 value → SP,0 pen-down position (0%)
+    penUpDur:   500,      // ms for SP lift
+    penDownDur: 500,      // ms for SP lower
     speed:      20,       // % of max speed
     accel:      50,
   };
@@ -410,11 +415,11 @@
     const spm = EBB.stepsPerMm;
     let m1 = 0, m2 = 0; // current stepper positions
 
-    // Enable motors
+    // Configure servo positions, enable motors, pen up
+    await configureEBBServo();
     await sendEBB('EM,1,1\r');
-    // Pen up
-    await sendEBB(`SP,1,100\r`);
-    await sleep(300);
+    await sendEBB(`SP,1,${EBB.penUpDur}\r`);
+    await sleep(EBB.penUpDur);
 
     async function moveTo(mmX, mmY) {
       const tgt1 = Math.round((mmX + mmY) * spm);
@@ -437,11 +442,11 @@
       if (!path.pts.length) continue;
       const isTitle = path.color === '#aaaaaa';
       const first = canvasToMm(path.pts[0], tf, isTitle);
-      await sendEBB('SP,1,100\r'); // pen up
-      await sleep(200);
+      await sendEBB(`SP,1,${EBB.penUpDur}\r`); // pen up
+      await sleep(EBB.penUpDur);
       await moveTo(first.x, first.y);
-      await sendEBB('SP,0,100\r'); // pen down
-      await sleep(200);
+      await sendEBB(`SP,0,${EBB.penDownDur}\r`); // pen down
+      await sleep(EBB.penDownDur);
       for (let i = 1; i < path.pts.length; i++) {
         if (stopRequested) break;
         const pt = canvasToMm(path.pts[i], tf, isTitle);
@@ -452,12 +457,18 @@
       render();
     }
 
-    await sendEBB('SP,1,100\r');
-    await sleep(300);
+    await sendEBB(`SP,1,${EBB.penUpDur}\r`);
+    await sleep(EBB.penUpDur);
     await moveTo(0, 0);
     await sendEBB('EM,0,0\r'); // motors off
 
     setState(stopRequested ? 'ready' : 'done', stopRequested ? 'Cancelled.' : 'Plot finished.');
+  }
+
+  async function configureEBBServo() {
+    await sendEBB(`SC,4,${EBB.penDownSC}\r`);  // pen-down servo position
+    await sendEBB(`SC,5,${EBB.penUpSC}\r`);    // pen-up servo position
+    await sendEBB('SC,10,0\r');                 // rate = immediate
   }
 
   async function sendEBB(cmd) {
@@ -593,14 +604,14 @@
   async function penUp() {
     try {
       if (MACHINES[machine].protocol === 'grbl') await sendGRBL(gPenUp());
-      else { await sendEBB('SP,1,100\r'); }
+      else { await configureEBBServo(); await sendEBB(`SP,1,${EBB.penUpDur}\r`); }
     } catch (e) { setState('error', e.message); }
   }
 
   async function penDown() {
     try {
       if (MACHINES[machine].protocol === 'grbl') await sendGRBL(gPenDown());
-      else { await sendEBB('SP,0,100\r'); }
+      else { await configureEBBServo(); await sendEBB(`SP,0,${EBB.penDownDur}\r`); }
     } catch (e) { setState('error', e.message); }
   }
 
