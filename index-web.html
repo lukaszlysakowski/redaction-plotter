@@ -331,9 +331,9 @@
             </select>
           </div>
           <div class="setting">
-            <label>Size</label>
-            <input type="range" id="titleSize" min="8" max="30" value="16" oninput="updateRangeDisplay(this); renderOnly()">
-            <span class="range-value" id="titleSize-val">16</span>
+            <label>Cap height on paper (mm)</label>
+            <input type="range" id="titleSize" min="1.5" max="6" step="0.1" value="2.5" oninput="updateRangeDisplay(this); renderOnly()">
+            <span class="range-value" id="titleSize-val">2.5</span>
           </div>
           <div class="setting">
             <label>From bottom (%)</label>
@@ -637,11 +637,18 @@ function font_adv(ch) {
   return titleFont.glyphs[ch] ? titleFont.glyphs[ch].adv : titleFont.defaultAdv * 0.6;
 }
 
+// Canvas px → mm on paper, as the plot pop-ups fit the piece: 11×17 sheet,
+// 15 mm margin, whichever way round fits larger. Within about 1% of A3.
+function titleMmPerPx() {
+  const long = 431.8 - 30, short = 279.4 - 30;
+  return Math.max(Math.min(long / width, short / height), Math.min(short / width, long / height));
+}
+
 function drawTitle() {
   if (!document.getElementById('showTitle').checked) return;
   if (!titleFont) return;
 
-  const capPx = parseFloat(document.getElementById('titleSize').value);
+  const capPx = parseFloat(document.getElementById('titleSize').value) / titleMmPerPx();
   const pctFromBottom = parseFloat(document.getElementById('titleFromBottom').value);
   const baseline = height * (1 - pctFromBottom / 100);
   const text = getTitleText();
@@ -1637,7 +1644,12 @@ function applySettings(settings) {
   document.getElementById('strokeColor').value = settings.strokeColor;
   document.getElementById('bgColor').value = settings.bgColor;
   if (settings.showTitle !== undefined) document.getElementById('showTitle').checked = settings.showTitle;
-  if (settings.titleSize) document.getElementById('titleSize').value = settings.titleSize;
+  if (settings.titleSize) {
+    // Presets saved before 11.28.26 hold the size in canvas px (8–30); convert to mm.
+    let v = parseFloat(settings.titleSize);
+    if (v >= 8) v = Math.round(v * titleMmPerPx() * 10) / 10;
+    document.getElementById('titleSize').value = v;
+  }
   if (settings.titleFromBottom) document.getElementById('titleFromBottom').value = settings.titleFromBottom;
   if (settings.titleFont && TITLE_FONTS.some(f => f.id === settings.titleFont)) loadTitleFont(settings.titleFont);
 
