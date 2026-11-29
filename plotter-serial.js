@@ -506,6 +506,26 @@
     papSel.onchange = () => { paper = papSel.value; };
     body.append(el('div', { className: 'row' }, [el('label', { textContent: 'Paper' }), papSel]));
 
+    // Title font, when the page offers a choice (window.PlotTitleFont)
+    const tf = window.PlotTitleFont;
+    if (tf && tf.fonts && tf.fonts.length > 1) {
+      const fSel = el('select', { disabled: active || state === 'paused' });
+      const cur = tf.current();
+      tf.fonts.forEach(f => fSel.append(el('option', { value: f.id, textContent: f.label, selected: f.id === cur })));
+      fSel.onchange = async () => {
+        const label = fSel.options[fSel.selectedIndex].textContent;
+        try {
+          const svg = await tf.set(fSel.value);
+          if (svg) svgText = svg;
+          message = 'Title font: ' + label + '.';
+        } catch (e) {
+          message = 'Font not changed: ' + e.message;
+        }
+        render();
+      };
+      body.append(el('div', { className: 'row' }, [el('label', { textContent: 'Title font' }), fSel]));
+    }
+
     // Connection
     if (!connected) {
       body.append(el('div', { className: 'row' }, [
