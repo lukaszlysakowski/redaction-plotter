@@ -80,6 +80,9 @@
   let currentPtIdx = 0;
   let timer = null;
   let readBuffer = '';
+  let ebbPos = { m1: 0, m2: 0 }; // AxiDraw motor steps from home
+  let parked = false;            // paused AxiDraw plot has finished lifting the pen
+  let manualJob = Promise.resolve(); // setup-button commands, one at a time
   let generation = 0;    // bumped by reset; a plot from an older generation may not send
 
   // ── CSS ─────────────────────────────────────────────────────────────────────
@@ -252,6 +255,7 @@
       port = await navigator.serial.requestPort();
       const cfg = MACHINES[machine];
       await openPort();
+      ebbPos = { m1: 0, m2: 0 };
       // Wake GRBL / check EBB — do NOT send $SLP here; it zeros position,
       // so it must only be sent once the carriage is physically at home.
       if (cfg.protocol === 'grbl') {
@@ -321,6 +325,7 @@
       }
       paths = [];
       currentPathIdx = 0;
+      ebbPos = { m1: 0, m2: 0 };
       const fresh = sketchSVG();
       if (fresh) svgText = fresh;
       setState('ready', 'Cleared. Move carriage to home corner, then click Start plot.');
@@ -477,8 +482,8 @@
     const job = generation;
     const tx = cmd => sendEBB(cmd, job);
 
-    const spm = EBB.stepsPerMm;
-    let m1 = 0, m2 = 0; // current stepper positions
+    ebbPos = { m1: 0, m2: 0 }; // the carriage starts at home
+    parked = false;
 
     // Configure servo positions, enable motors, pen up
     await configureEBBServo(job);
@@ -486,22 +491,36 @@
     await tx(`SP,1,${EBB.penUpDur}\r`);
     await sleep(EBB.penUpDur);
 
-    async function moveTo(mmX, mmY) {
-      const tgt1 = Math.round((mmX + mmY) * spm);
-      const tgt2 = Math.round((mmX - mmY) * spm);
-      const d1 = tgt1 - m1, d2 = tgt2 - m2;
-      if (d1 === 0 && d2 === 0) return;
-      const dist = Math.max(Math.abs(d1), Math.abs(d2));
-      const speedPct = EBB.speed;
-      const maxStepsPerSec = speedPct / 100 * 25000;
-      const durationMs = Math.max(1, Math.round(dist / maxStepsPerSec * 1000));
-      await tx(`SM,${durationMs},${d1},${d2}\r`);
-      m1 = tgt1; m2 = tgt2;
+    const moveTo = (mmX, mmY) => {
+      const spm = EBB.stepsPerMm;
+      return ebbMoveSteps(Math.round((mmX + mmY) * spm), Math.round((mmX - mmY) * spm), job);
+    };
+
+    // Lift the pen and wait; on resume, go back to where the plot stopped.
+    async function holdIfPaused(penWasDown) {
+      if (!pauseRequested || stopRequested) return;
+      const here = { ...ebbPos };
+      await tx(`SP,1,${EBB.penUpDur}\r`);
+      await sleep(EBB.penUpDur);
+      parked = true;
+      setState('paused', 'Paused. Pen is up.');
+      while (pauseRequested && !stopRequested) await sleep(200);
+      parked = false;
+      await manualJob;
+      if (stopRequested) return;
+      await tx(`SP,1,${EBB.penUpDur}\r`);
+      await sleep(EBB.penUpDur);
+      await ebbMoveSteps(here.m1, here.m2, job);
+      if (penWasDown) {
+        await tx(`SP,0,${EBB.penDownDur}\r`);
+        await sleep(EBB.penDownDur);
+      }
     }
 
     let total = paths.length, done = 0;
 
     for (let pi = 0; pi < paths.length; pi++) {
+      await holdIfPaused(false);
       if (stopRequested) break;
       const path = paths[pi];
       if (!path.pts.length) continue;
@@ -513,6 +532,7 @@
       await tx(`SP,0,${EBB.penDownDur}\r`); // pen down
       await sleep(EBB.penDownDur);
       for (let i = 1; i < path.pts.length; i++) {
+        await holdIfPaused(true);
         if (stopRequested) break;
         const pt = canvasToMm(path.pts[i], tf, isTitle);
         await moveTo(pt.x, pt.y);
@@ -528,6 +548,15 @@
     await tx('EM,0,0\r'); // motors off
 
     setState(stopRequested ? 'ready' : 'done', stopRequested ? 'Cancelled.' : 'Plot finished.');
+  }
+
+  async function ebbMoveSteps(m1, m2, job = generation) {
+    const d1 = m1 - ebbPos.m1, d2 = m2 - ebbPos.m2;
+    if (d1 === 0 && d2 === 0) return;
+    const maxStepsPerSec = EBB.speed / 100 * 25000;
+    const ms = Math.max(1, Math.round(Math.max(Math.abs(d1), Math.abs(d2)) / maxStepsPerSec * 1000));
+    await sendEBB(`SM,${ms},${d1},${d2}\r`, job);
+    ebbPos = { m1, m2 };
   }
 
   async function configureEBBServo(job = generation) {
@@ -635,7 +664,7 @@
       }
     }
     if (state === 'plotting') {
-      acts.append(button('Pause', 'stop', () => { pauseRequested = true; setState('paused', 'Paused.'); }));
+      acts.append(button('Pause', 'stop', () => { pauseRequested = true; setState('paused', MACHINES[machine].protocol === 'ebb' ? 'Pausing…' : 'Paused.'); }));
       acts.append(button('Cancel', 'stop', () => { stopRequested = true; }));
     }
     if (state === 'paused') {
@@ -645,12 +674,14 @@
     body.append(acts);
 
     // Pen setup
-    if (connected && !active) {
+    const pausing = state === 'paused' && MACHINES[machine].protocol === 'ebb' && !parked;
+    if (connected && !active && !pausing) {
+      const manual = fn => () => { manualJob = manualJob.then(fn); };
       body.append(el('div', { className: 'row sep' }, [el('label', { textContent: 'Setup' })]));
       body.append(el('div', { className: 'row', style: 'margin-top:4px' }, [
-        button('Pen up',      '', penUp),
-        button('Pen down',    '', penDown),
-        button('Return home', '', goHome),
+        button('Pen up',      '', manual(penUp)),
+        button('Pen down',    '', manual(penDown)),
+        button('Return home', '', manual(goHome)),
       ]));
     }
   }
@@ -698,9 +729,11 @@
         await sendGRBL(gPenUp());
         await sendGRBL(gRapid(0, 0)); // absolute 0,0 = home (where $SLP zeroed)
       } else {
-        await sendEBB('SP,1,100\r');
-        await sleep(300);
-        await sendEBB('SM,2000,0,0\r');
+        await configureEBBServo();
+        await sendEBB(`SP,1,${EBB.penUpDur}\r`);
+        await sleep(EBB.penUpDur);
+        await sendEBB('EM,1,1\r');
+        await ebbMoveSteps(0, 0);
       }
     } catch (e) { setState('error', e.message); }
   }
