@@ -81,7 +81,7 @@
   let timer = null;
   let readBuffer = '';
   let ebbPos = { m1: 0, m2: 0 }; // AxiDraw motor steps from home
-  let parked = false;            // paused AxiDraw plot has finished lifting the pen
+  let parked = false;            // paused plot has finished lifting the pen
   let manualJob = Promise.resolve(); // setup-button commands, one at a time
   let generation = 0;    // bumped by reset; a plot from an older generation may not send
 
@@ -412,11 +412,29 @@
     await tx('$SLP\n');
     await sleep(300); // give firmware time to settle after $SLP
 
+    let here = { x: 0, y: 0 }; // last commanded position, page mm
+    parked = false;
+
+    // Lift the pen and wait; on resume, go back to where the plot stopped.
+    async function holdIfPaused(penWasDown) {
+      if (!pauseRequested || stopRequested) return;
+      await tx(gPenUp());
+      parked = true;
+      setState('paused', 'Paused. Pen is up.');
+      while (pauseRequested && !stopRequested) await sleep(200);
+      parked = false;
+      await manualJob;
+      if (stopRequested) return;
+      await tx(gPenUp());
+      await tx(gRapid(here.x, here.y));
+      if (penWasDown) await tx(gPenDown());
+    }
+
     let total = paths.length, done = 0;
 
     for (let pi = 0; pi < paths.length; pi++) {
+      await holdIfPaused(false);
       if (stopRequested) break;
-      while (pauseRequested && !stopRequested) await sleep(200);
 
       const path = paths[pi];
       if (!path.pts.length) continue;
@@ -425,13 +443,15 @@
       const first = canvasToMm(path.pts[0], tf, isTitle);
       await tx(gPenUp());
       await tx(gRapid(first.x, first.y));
+      here = first;
       await tx(gPenDown());
 
       for (let i = 1; i < path.pts.length; i++) {
+        await holdIfPaused(true);
         if (stopRequested) break;
-        while (pauseRequested && !stopRequested) await sleep(200);
         const pt = canvasToMm(path.pts[i], tf, isTitle);
         await tx(gFeed(pt.x, pt.y));
+        here = pt;
       }
 
       done++;
@@ -664,7 +684,7 @@
       }
     }
     if (state === 'plotting') {
-      acts.append(button('Pause', 'stop', () => { pauseRequested = true; setState('paused', MACHINES[machine].protocol === 'ebb' ? 'Pausing…' : 'Paused.'); }));
+      acts.append(button('Pause', 'stop', () => { pauseRequested = true; setState('paused', 'Pausing…'); }));
       acts.append(button('Cancel', 'stop', () => { stopRequested = true; }));
     }
     if (state === 'paused') {
@@ -674,7 +694,7 @@
     body.append(acts);
 
     // Pen setup
-    const pausing = state === 'paused' && MACHINES[machine].protocol === 'ebb' && !parked;
+    const pausing = state === 'paused' && !parked;
     if (connected && !active && !pausing) {
       const manual = fn => () => { manualJob = manualJob.then(fn); };
       body.append(el('div', { className: 'row sep' }, [el('label', { textContent: 'Setup' })]));
