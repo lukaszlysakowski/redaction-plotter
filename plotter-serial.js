@@ -678,9 +678,10 @@
     // Actions
     const acts = el('div', { className: 'row' });
     if (connected && svgText && ['idle', 'ready', 'done', 'error'].includes(state)) {
-      acts.append(button(state === 'done' ? 'Plot again' : 'Start plot', 'go', startPlot));
+      const startFresh = () => { svgText = sketchSVG() || svgText; startPlot(); };
+      acts.append(button(state === 'done' ? 'Plot again' : 'Start plot', 'go', state === 'done' ? startPlot : startFresh));
       if (state === 'done') {
-        acts.append(button('Plot new', '', () => { svgText = sketchSVG() || svgText; startPlot(); }));
+        acts.append(button('Plot new', '', startFresh));
       }
     }
     if (state === 'plotting') {
