@@ -80,6 +80,7 @@
   let currentPtIdx = 0;
   let timer = null;
   let readBuffer = '';
+  let generation = 0;    // bumped by reset; a plot from an older generation may not send
 
   // ── CSS ─────────────────────────────────────────────────────────────────────
 
@@ -250,10 +251,7 @@
     try {
       port = await navigator.serial.requestPort();
       const cfg = MACHINES[machine];
-      await port.open({ baudRate: cfg.baud });
-      writer = port.writable.getWriter();
-      reader = port.readable.getReader();
-      startReading();
+      await openPort();
       // Wake GRBL / check EBB — do NOT send $SLP here; it zeros position,
       // so it must only be sent once the carriage is physically at home.
       if (cfg.protocol === 'grbl') {
@@ -268,14 +266,75 @@
     }
   }
 
-  async function disconnect() {
-    stopRequested = true;
+  async function openPort() {
+    await port.open({ baudRate: MACHINES[machine].baud });
+    writer = port.writable.getWriter();
+    reader = port.readable.getReader();
+    readBuffer = '';
+    startReading();
+  }
+
+  async function closePort() {
     try {
       if (reader) { await reader.cancel(); reader.releaseLock(); reader = null; }
       if (writer) { writer.releaseLock(); writer = null; }
-      if (port)   { await port.close(); port = null; }
+      await port.close();
     } catch (_) {}
+  }
+
+  async function disconnect() {
+    stopRequested = true;
+    if (port) { await closePort(); port = null; }
     setState('disconnected', 'Disconnected.');
+  }
+
+  // Throw away everything still queued (in the plotter and in this page) and reconnect.
+  async function resetPlotter() {
+    generation++;
+    stopRequested = true;
+    pauseRequested = false;
+    _responseResolve = null;
+    const grbl = MACHINES[machine].protocol === 'grbl';
+    setState('resetting', 'Resetting…');
+    try {
+      if (grbl) {
+        await send('!');       // feed hold first, so the reset keeps the pen height
+        await sleep(500);
+        await send('\x18');    // soft reset empties the motion queue
+      } else {
+        await send('ES\r');    // emergency stop empties the motion queue
+      }
+      await sleep(1000);
+      await closePort();
+      await openPort();
+      await sleep(500);
+      if (grbl) {
+        for (const line of ['$X', 'G21', 'G90', gPenUp().trim(), '$SLP']) {
+          await send(line + '\n');
+          await sleep(300);
+        }
+      } else {
+        await configureEBBServo();
+        await sendEBB(`SP,1,${EBB.penUpDur}\r`);
+        await sleep(EBB.penUpDur);
+        await sendEBB('EM,0,0\r');
+      }
+      paths = [];
+      currentPathIdx = 0;
+      const fresh = sketchSVG();
+      if (fresh) svgText = fresh;
+      setState('ready', 'Cleared. Move carriage to home corner, then click Start plot.');
+    } catch (e) {
+      await closePort();
+      port = null;
+      setState('disconnected', `Reset failed (${e.message}). Click Connect USB.`);
+    }
+  }
+
+  // The current drawing, read from the page.
+  function sketchSVG() {
+    const get = getSVGFn || window.buildOptimizedSVG || window.buildSVG;
+    return get ? get() : null;
   }
 
   async function send(text) {
@@ -336,14 +395,16 @@
     setState('plotting', 'Plotting…');
     stopRequested = false;
     pauseRequested = false;
+    const job = generation;
+    const tx = cmd => sendGRBL(cmd, job);
 
     // Mirror drawcore.py's fresh-plot sequence exactly:
     //   1. G21 G90 + pen UP first (so $SLP zeroes Z at the raised height)
     //   2. $SLP after pen is raised (wakes motors, zeroes all axes to 0,0,0)
     //   3. Absolute negative coordinates: G-code X = −page_y, G-code Y = −page_x
-    await sendGRBL('G21\nG90\n');
-    await sendGRBL(gPenUp());
-    await sendGRBL('$SLP\n');
+    await tx('G21\nG90\n');
+    await tx(gPenUp());
+    await tx('$SLP\n');
     await sleep(300); // give firmware time to settle after $SLP
 
     let total = paths.length, done = 0;
@@ -357,15 +418,15 @@
       const isTitle = path.color === '#aaaaaa';
 
       const first = canvasToMm(path.pts[0], tf, isTitle);
-      await sendGRBL(gPenUp());
-      await sendGRBL(gRapid(first.x, first.y));
-      await sendGRBL(gPenDown());
+      await tx(gPenUp());
+      await tx(gRapid(first.x, first.y));
+      await tx(gPenDown());
 
       for (let i = 1; i < path.pts.length; i++) {
         if (stopRequested) break;
         while (pauseRequested && !stopRequested) await sleep(200);
         const pt = canvasToMm(path.pts[i], tf, isTitle);
-        await sendGRBL(gFeed(pt.x, pt.y));
+        await tx(gFeed(pt.x, pt.y));
       }
 
       done++;
@@ -374,15 +435,16 @@
       render();
     }
 
-    await sendGRBL(gPenUp());
-    await sendGRBL(gRapid(0, 0)); // absolute 0,0 = home (where $SLP zeroed)
-    await sendGRBL('M5\n');
+    await tx(gPenUp());
+    await tx(gRapid(0, 0)); // absolute 0,0 = home (where $SLP zeroed)
+    await tx('M5\n');
 
     setState(stopRequested ? 'ready' : 'done', stopRequested ? 'Cancelled.' : 'Plot finished.');
   }
 
-  async function sendGRBL(cmd) {
+  async function sendGRBL(cmd, job = generation) {
     for (const line of cmd.split('\n').filter(l => l.trim())) {
+      if (job !== generation) throw new Error('Reset');
       await send(line + '\n');
       const resp = await waitForResponse(15000);
       if (resp.toLowerCase().startsWith('error')) throw new Error(`GRBL: ${resp}`);
@@ -412,14 +474,16 @@
     const tf = computeTransform(svgW(), svgH(), paper);
     setState('plotting', 'Plotting…');
     stopRequested = false;
+    const job = generation;
+    const tx = cmd => sendEBB(cmd, job);
 
     const spm = EBB.stepsPerMm;
     let m1 = 0, m2 = 0; // current stepper positions
 
     // Configure servo positions, enable motors, pen up
-    await configureEBBServo();
-    await sendEBB('EM,1,1\r');
-    await sendEBB(`SP,1,${EBB.penUpDur}\r`);
+    await configureEBBServo(job);
+    await tx('EM,1,1\r');
+    await tx(`SP,1,${EBB.penUpDur}\r`);
     await sleep(EBB.penUpDur);
 
     async function moveTo(mmX, mmY) {
@@ -431,7 +495,7 @@
       const speedPct = EBB.speed;
       const maxStepsPerSec = speedPct / 100 * 25000;
       const durationMs = Math.max(1, Math.round(dist / maxStepsPerSec * 1000));
-      await sendEBB(`SM,${durationMs},${d1},${d2}\r`);
+      await tx(`SM,${durationMs},${d1},${d2}\r`);
       m1 = tgt1; m2 = tgt2;
     }
 
@@ -443,10 +507,10 @@
       if (!path.pts.length) continue;
       const isTitle = path.color === '#aaaaaa';
       const first = canvasToMm(path.pts[0], tf, isTitle);
-      await sendEBB(`SP,1,${EBB.penUpDur}\r`); // pen up
+      await tx(`SP,1,${EBB.penUpDur}\r`); // pen up
       await sleep(EBB.penUpDur);
       await moveTo(first.x, first.y);
-      await sendEBB(`SP,0,${EBB.penDownDur}\r`); // pen down
+      await tx(`SP,0,${EBB.penDownDur}\r`); // pen down
       await sleep(EBB.penDownDur);
       for (let i = 1; i < path.pts.length; i++) {
         if (stopRequested) break;
@@ -458,21 +522,22 @@
       render();
     }
 
-    await sendEBB(`SP,1,${EBB.penUpDur}\r`);
+    await tx(`SP,1,${EBB.penUpDur}\r`);
     await sleep(EBB.penUpDur);
     await moveTo(0, 0);
-    await sendEBB('EM,0,0\r'); // motors off
+    await tx('EM,0,0\r'); // motors off
 
     setState(stopRequested ? 'ready' : 'done', stopRequested ? 'Cancelled.' : 'Plot finished.');
   }
 
-  async function configureEBBServo() {
-    await sendEBB(`SC,4,${EBB.penDownSC}\r`);  // pen-down servo position
-    await sendEBB(`SC,5,${EBB.penUpSC}\r`);    // pen-up servo position
-    await sendEBB(`SC,10,${EBB.penServoRate}\r`); // servo rate (0=instant)
+  async function configureEBBServo(job = generation) {
+    await sendEBB(`SC,4,${EBB.penDownSC}\r`, job);  // pen-down servo position
+    await sendEBB(`SC,5,${EBB.penUpSC}\r`, job);    // pen-up servo position
+    await sendEBB(`SC,10,${EBB.penServoRate}\r`, job); // servo rate (0=instant)
   }
 
-  async function sendEBB(cmd) {
+  async function sendEBB(cmd, job = generation) {
+    if (job !== generation) throw new Error('Reset');
     await send(cmd);
     await waitForResponse(10000);
   }
@@ -499,7 +564,7 @@
     body.replaceChildren();
 
     const connected = !!port;
-    const active = state === 'plotting';
+    const active = state === 'plotting' || state === 'resetting';
     panel.querySelector('.dot').className = 'dot' + (connected ? ' on' : '');
 
     // Machine selector
@@ -546,6 +611,7 @@
     } else {
       body.append(el('div', { className: 'row' }, [
         button('Disconnect', '', disconnect, active),
+        button('Reset & clear', 'stop', resetPlotter, state === 'resetting'),
       ]));
     }
 
@@ -564,8 +630,8 @@
     const acts = el('div', { className: 'row' });
     if (connected && svgText && ['idle', 'ready', 'done', 'error'].includes(state)) {
       acts.append(button(state === 'done' ? 'Plot again' : 'Start plot', 'go', startPlot));
-      if (state === 'done' && getSVGFn) {
-        acts.append(button('Plot new', '', () => { svgText = getSVGFn(); setState('ready', 'Ready — click Start plot.'); startPlot(); }));
+      if (state === 'done') {
+        acts.append(button('Plot new', '', () => { svgText = sketchSVG() || svgText; startPlot(); }));
       }
     }
     if (state === 'plotting') {
@@ -594,11 +660,12 @@
     paths = parseSVG(svgText);
     currentPathIdx = 0;
     state = 'plotting';
+    const job = generation;
     try {
       if (MACHINES[machine].protocol === 'grbl') await plotGRBL();
       else await plotEBB();
     } catch (e) {
-      setState('error', e.message);
+      if (job === generation) setState('error', e.message);
     }
   }
 
