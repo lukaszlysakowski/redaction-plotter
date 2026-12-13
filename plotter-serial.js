@@ -72,10 +72,13 @@
   let getSVGFn = null;
   let paths = [];        // [{pts:[{x,y},...], color}]  — canvas units
   let transform = null;  // {ox, oy, scale, turned} — canvas→mm
-  let state = 'disconnected'; // disconnected | idle | ready | plotting | paused | done | error
+  let state = 'disconnected'; // disconnected | idle | ready | plotting | paused | penchange | done | error
+  let plotStartedAt = null;     // ms; set when a plot starts, cleared when it stops
+  let notifyOn = (() => { try { return localStorage.getItem('serialplot-notify') === '1'; } catch (e) { return false; } })();
   let message = '';
   let stopRequested = false;
   let pauseRequested = false;
+  let penChangeWaiting = false; // true while a plot waits for the next colour's pen
   let currentPathIdx = 0;
   let currentPtIdx = 0;
   let timer = null;
@@ -129,8 +132,61 @@
   }
 
   function setState(s, msg) {
+    const prev = state;
     state = s;
     message = msg || '';
+    if (s === 'penchange' && plotStartedAt) notifyPenChange(msg);
+    // A plot has stopped: finished, cancelled, failed, or the USB link dropped.
+    // (Pause keeps it going; a reset is the user's own doing.)
+    const running = ['plotting', 'paused', 'penchange'];
+    if (plotStartedAt && running.includes(prev) && !running.includes(s)) {
+      if (['done', 'ready', 'error', 'disconnected'].includes(s)) notifyStopped(s, message);
+      plotStartedAt = null;
+    }
+    render();
+  }
+
+  // ── notification when a plot stops (Mac banner via the browser) ─────────────
+
+  function fmtDuration(ms) {
+    const t = Math.round(ms / 1000), h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), sec = t % 60;
+    return h ? `${h}h ${String(m).padStart(2, '0')}m` : m ? `${m}m ${String(sec).padStart(2, '0')}s` : `${sec}s`;
+  }
+
+  function notifyStopped(s, msg) {
+    if (!notifyOn || !('Notification' in window) || Notification.permission !== 'granted') return;
+    const took = fmtDuration(Date.now() - plotStartedAt);
+    const label = (MACHINES[machine] || {}).label || 'Plotter';
+    const title = s === 'done' ? 'Plot finished'
+                : s === 'error' ? 'Plot stopped: error'
+                : s === 'disconnected' ? 'Plot stopped: plotter disconnected'
+                : 'Plot cancelled';
+    const why = (s === 'error' || s === 'disconnected') && msg ? ' · ' + msg : '';
+    const body = s === 'done' ? `${label} · ${took}` : `${label} · after ${took}${why}`;
+    try {
+      const n = new Notification(title, { body, tag: 'serialplot', requireInteraction: s !== 'done' });
+      n.onclick = () => { window.focus(); n.close(); };
+    } catch (e) { /* notifications unavailable here */ }
+  }
+
+  function notifyPenChange(msg) {
+    if (!notifyOn || !('Notification' in window) || Notification.permission !== 'granted') return;
+    try {
+      const n = new Notification('Pen change', { body: String(msg).replace(/<[^>]+>/g, ''), tag: 'serialplot', requireInteraction: true });
+      n.onclick = () => { window.focus(); n.close(); };
+    } catch (e) { /* notifications unavailable here */ }
+  }
+
+  async function setNotify(on) {
+    if (on) {
+      if (!('Notification' in window)) { message = 'This browser cannot show notifications.'; on = false; }
+      else if (Notification.permission !== 'granted') {
+        const p = await Notification.requestPermission();
+        if (p !== 'granted') { message = 'Notifications are blocked for this site in Chrome settings.'; on = false; }
+      }
+    }
+    notifyOn = on;
+    try { localStorage.setItem('serialplot-notify', on ? '1' : '0'); } catch (e) { /* private mode */ }
     render();
   }
 
@@ -161,13 +217,61 @@
           if (tag === 'polygon' && pts.length) pts.push({ ...pts[0] }); // close
         } else if (tag === 'path') {
           pts = pathDToPts(el.getAttribute('d') || '');
+        } else if (tag === 'circle') {
+          pts = circlePts(+el.getAttribute('cx'), +el.getAttribute('cy'), +el.getAttribute('r'));
         }
 
-        if (pts && pts.length > 1) groupPaths.push({ color, pts });
+        if (pts && pts.length) groupPaths.push({ color, pts });
       }
       result.push(...groupPaths);
     }
     return result;
+  }
+
+  // A circle as a closed ring. Stipple dots (radius under ~2 canvas px, about the
+  // width of the pen) become a single point: the pen just touches down there.
+  function circlePts(cx, cy, r) {
+    if (!isFinite(cx) || !isFinite(cy)) return null;
+    if (!(r >= 2)) return [{ x: cx, y: cy }];
+    const n = Math.max(12, Math.min(72, Math.ceil(2 * Math.PI * r / 2)));
+    const pts = [];
+    for (let i = 0; i <= n; i++) {
+      const a = 2 * Math.PI * i / n;
+      pts.push({ x: cx + r * Math.cos(a), y: cy + r * Math.sin(a) });
+    }
+    return pts;
+  }
+
+  // ── colour passes (one pen each) ─────────────────────────────────────────────
+
+  const PEN_NAMES = {
+    '#000': 'black', '#000000': 'black', '#0a0a0a': 'black', '#111': 'black', '#111111': 'black',
+    '#333': 'dark grey', '#333333': 'dark grey', '#666': 'grey', '#666666': 'grey',
+    '#a93b2a': 'red', '#3d4460': 'blue', '#d4e9f9': 'light blue',
+    '#fff': 'white', '#ffffff': 'white', '#efefef': 'white',
+    '#aaaaaa': 'title',
+  };
+  function penName(color) {
+    const c = String(color || '').toLowerCase();
+    return PEN_NAMES[c] || c || 'next';
+  }
+  // The colour groups in the order they plot, read from the SVG text (cached).
+  let _passCache = { svg: null, list: [] };
+  function passList() {
+    if (_passCache.svg !== svgText) {
+      const list = [];
+      for (const m of (svgText || '').matchAll(/<g\b[^>]*\bstroke="([^"]+)"/g)) if (!list.includes(m[1])) list.push(m[1]);
+      _passCache = { svg: svgText, list };
+    }
+    return _passCache.list;
+  }
+  function passLabel(color) {
+    const n = penName(color);
+    return n === 'title' ? 'the title' : n;
+  }
+  function penChangeMessage(prev, next) {
+    const pen = penName(next) === 'title' ? 'the pen for the title' : `the ${penName(next)} pen`;
+    return `${passLabel(prev)[0].toUpperCase() + passLabel(prev).slice(1)} done. Put in ${pen}, then click Continue.`;
   }
 
   function pathDToPts(d) {
@@ -393,6 +497,20 @@
 
   function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
 
+  // Between colour groups: lift the pen, stop where the carriage is, and wait for
+  // the pen to be changed. Continue or Cancel ends the wait; so does a reset.
+  async function waitPenChange(prevColor, nextColor, liftPen) {
+    await liftPen();
+    parked = true;
+    penChangeWaiting = true;
+    setState('penchange', penChangeMessage(prevColor, nextColor));
+    while (penChangeWaiting && !stopRequested) await sleep(200);
+    penChangeWaiting = false;
+    parked = false;
+    await manualJob;
+    if (!stopRequested) setState('plotting', `Plotting ${passLabel(nextColor)}…`);
+  }
+
   // ── GRBL plotting (iDraw) ────────────────────────────────────────────────────
 
   async function plotGRBL() {
@@ -438,6 +556,10 @@
 
       const path = paths[pi];
       if (!path.pts.length) continue;
+      if (pi > 0 && path.color !== paths[pi - 1].color) {
+        await waitPenChange(paths[pi - 1].color, path.color, () => tx(gPenUp()));
+        if (stopRequested) break;
+      }
       const isTitle = path.color === '#aaaaaa';
 
       const first = canvasToMm(path.pts[0], tf, isTitle);
@@ -456,7 +578,7 @@
 
       done++;
       currentPathIdx = pi;
-      message = `Path ${done}/${total}`;
+      message = (passList().length > 1 ? passLabel(path.color) + ' · ' : '') + `path ${done}/${total}`;
       render();
     }
 
@@ -544,6 +666,13 @@
       if (stopRequested) break;
       const path = paths[pi];
       if (!path.pts.length) continue;
+      if (pi > 0 && path.color !== paths[pi - 1].color) {
+        await waitPenChange(paths[pi - 1].color, path.color, async () => {
+          await tx(`SP,1,${EBB.penUpDur}\r`);
+          await sleep(EBB.penUpDur);
+        });
+        if (stopRequested) break;
+      }
       const isTitle = path.color === '#aaaaaa';
       const first = canvasToMm(path.pts[0], tf, isTitle);
       await tx(`SP,1,${EBB.penUpDur}\r`); // pen up
@@ -558,7 +687,7 @@
         await moveTo(pt.x, pt.y);
       }
       done++;
-      message = `Path ${done}/${total}`;
+      message = (passList().length > 1 ? passLabel(path.color) + ' · ' : '') + `path ${done}/${total}`;
       render();
     }
 
@@ -625,7 +754,7 @@
     body.append(el('div', { className: 'row' }, [el('label', { textContent: 'Plotter' }), machSel]));
 
     // Paper selector
-    const papSel = el('select', { disabled: active });
+    const papSel = el('select', { disabled: active || state === 'penchange' });
     Object.entries(PAPERS).forEach(([id, p]) => {
       papSel.append(el('option', { value: id, textContent: p.label, selected: id === paper }));
     });
@@ -635,7 +764,7 @@
     // Title font, when the page offers a choice (window.PlotTitleFont)
     const tf = window.PlotTitleFont;
     if (tf && tf.fonts && tf.fonts.length > 1) {
-      const fSel = el('select', { disabled: active || state === 'paused' });
+      const fSel = el('select', { disabled: active || state === 'paused' || state === 'penchange' });
       const cur = tf.current();
       tf.fonts.forEach(f => fSel.append(el('option', { value: f.id, textContent: f.label, selected: f.id === cur })));
       fSel.onchange = async () => {
@@ -659,13 +788,22 @@
       ]));
     } else {
       body.append(el('div', { className: 'row' }, [
-        button('Disconnect', '', disconnect, active),
+        button('Disconnect', '', disconnect, active || state === 'penchange'),
         button('Reset & clear', 'stop', resetPlotter, state === 'resetting'),
       ]));
     }
 
+    // Colour passes: one pen each, with a stop to change pens between them
+    const passes = passList();
+    if (passes.length > 1) {
+      body.append(el('div', { className: 'row' }, [
+        el('label', { textContent: 'Passes' }),
+        el('span', { textContent: passes.map(penName).join(' → ') + ' (pen change between each)' }),
+      ]));
+    }
+
     // Progress bar
-    if (active && paths.length) {
+    if ((active || state === 'penchange') && paths.length) {
       const done = paths.slice(0, currentPathIdx).length;
       const pct = Math.round(done / paths.length * 100);
       const bar = el('div', { className: 'prog' }, [el('div', { className: 'prog-bar', style: `width:${pct}%` })]);
@@ -692,7 +830,21 @@
       acts.append(button('Resume', 'go', () => { pauseRequested = false; setState('plotting', 'Plotting…'); }));
       acts.append(button('Cancel', 'stop', () => { stopRequested = true; pauseRequested = false; }));
     }
+    if (state === 'penchange') {
+      acts.append(button('Continue', 'go', () => { penChangeWaiting = false; }));
+      acts.append(button('Cancel', 'stop', () => { stopRequested = true; penChangeWaiting = false; }));
+    }
     body.append(acts);
+
+    // Notify when a plot stops: a Mac banner from the browser, nothing leaves the computer
+    const notify = el('input', { type: 'checkbox', checked: notifyOn });
+    notify.onchange = () => setNotify(notify.checked);
+    const notifyKids = [el('label', {}, [notify, el('span', { textContent: ' Notify me at pen changes and when a plot stops' })])];
+    if (notifyOn) notifyKids.push(button('Test', '', () => {
+      try { new Notification('Serial Plot', { body: 'Notifications are on.', tag: 'serialplot' }); }
+      catch (e) { message = 'Could not show a notification: ' + e.message; render(); }
+    }));
+    body.append(el('div', { className: 'row' }, notifyKids));
 
     // Pen setup
     const pausing = state === 'paused' && !parked;
@@ -712,6 +864,7 @@
     paths = parseSVG(svgText);
     currentPathIdx = 0;
     state = 'plotting';
+    plotStartedAt = Date.now();
     const job = generation;
     try {
       if (MACHINES[machine].protocol === 'grbl') await plotGRBL();
