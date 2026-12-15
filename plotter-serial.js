@@ -26,8 +26,8 @@
   const MACHINES = {
     // iDraw axis mapping: page_x = machine −Y (420 mm), page_y = machine −X (297 mm)
     // So G-code X = −page_y, G-code Y = −page_x (swapped + negated)
-    idraw:   { label: 'iDraw A3',  baud: 115200, protocol: 'grbl', axisSwap: true  },
-    axidraw: { label: 'AxiDraw',   baud: 115200, protocol: 'ebb',  axisSwap: false },
+    idraw:   { label: 'iDraw A3',  baud: 115200, protocol: 'grbl', axisSwap: true,  reach: [420, 297] },
+    axidraw: { label: 'AxiDraw',   baud: 115200, protocol: 'ebb',  axisSwap: false, reach: [430, 297] },
   };
 
   // iDraw geometry (from drawcore.py + driver):
@@ -336,6 +336,40 @@
     }
   }
 
+  // Actual size: the SVG's own millimetres, from the sheet's top-left corner (no margin, not turned).
+  let actualSize = false;
+  const REACH_SAFETY_MM = 2;
+
+  function svgMmWidth() {
+    const root = (svgText || '').match(/<svg\b[^>]*>/);
+    const m = root && root[0].match(/\bwidth\s*=\s*["']\s*([\d.]+)\s*mm/);
+    return m ? parseFloat(m[1]) : null;
+  }
+
+  function plotTransform() {
+    if (!actualSize) return computeTransform(svgW(), svgH(), paper);
+    const wmm = svgMmWidth();
+    if (!wmm) throw new Error('Actual size needs an SVG whose width is given in mm.');
+    return { turned: false, scale: wmm / svgW(), ox: 0, oy: 0, actual: true };
+  }
+
+  // Refuse before any movement if the drawing leaves the paper or the plotter's reach.
+  function checkFits(tf) {
+    if (!tf.actual) return;
+    const p = PAPERS[paper] || PAPERS[DEFAULT_PAPER];
+    const pw = Math.max(p.w, p.h), ph = Math.min(p.w, p.h);
+    const r = MACHINES[machine].reach;
+    let mx = 0, my = 0;
+    for (const path of paths) for (const pt of path.pts) {
+      const q = canvasToMm(pt, tf, false);
+      if (q.x < -0.05 || q.y < -0.05) throw new Error('Part of the drawing lies off the paper.');
+      mx = Math.max(mx, q.x); my = Math.max(my, q.y);
+    }
+    if (mx > pw + 0.05 || my > ph + 0.05) throw new Error(`The drawing (${mx.toFixed(1)} × ${my.toFixed(1)} mm) is larger than the paper.`);
+    if (mx > r[0] - REACH_SAFETY_MM || my > r[1] - REACH_SAFETY_MM)
+      throw new Error(`The drawing reaches ${mx.toFixed(1)} × ${my.toFixed(1)} mm; the ${MACHINES[machine].label} reaches ${r[0] - REACH_SAFETY_MM} × ${r[1] - REACH_SAFETY_MM} mm.`);
+  }
+
   // titleMode: for '#aaaaaa' title paths, anchor to paper bottom margin (MARGIN_MM)
   // instead of tf.ox (composition edge), so slider value 1 lands near the paper's
   // physical bottom edge regardless of how much margin the composition leaves.
@@ -348,7 +382,7 @@
     }
     return {
       x: tf.ox + pt.x * tf.scale,
-      y: (titleMode ? MARGIN_MM : tf.oy) + pt.y * tf.scale,
+      y: (titleMode && !tf.actual ? MARGIN_MM : tf.oy) + pt.y * tf.scale,
     };
   }
 
@@ -514,7 +548,8 @@
   // ── GRBL plotting (iDraw) ────────────────────────────────────────────────────
 
   async function plotGRBL() {
-    const tf = computeTransform(svgW(), svgH(), paper);
+    const tf = plotTransform();
+    checkFits(tf);
     setState('plotting', 'Plotting…');
     stopRequested = false;
     pauseRequested = false;
@@ -618,7 +653,8 @@
   async function plotEBB() {
     // EBB (AxiDraw) plotting: convert mm positions to CoreXY stepper steps
     // Motor1 = X+Y, Motor2 = X-Y (in steps)
-    const tf = computeTransform(svgW(), svgH(), paper);
+    const tf = plotTransform();
+    checkFits(tf);
     setState('plotting', 'Plotting…');
     stopRequested = false;
     const job = generation;
@@ -760,6 +796,8 @@
     });
     papSel.onchange = () => { paper = papSel.value; };
     body.append(el('div', { className: 'row' }, [el('label', { textContent: 'Paper' }), papSel]));
+    if (actualSize) body.append(el('div', { className: 'row', style: 'color:#c8a470' },
+      [el('span', { textContent: "Actual size: 1:1 from the sheet's top-left corner." })]));
 
     // Title font, when the page offers a choice (window.PlotTitleFont)
     const tf = window.PlotTitleFont;
@@ -932,7 +970,9 @@
     if (panel) panel.style.display = 'none';
   }
 
-  function open(svg) {
+  // opts.actualSize: plot at 1:1 from the sheet's corner instead of fitting to the paper.
+  function open(svg, opts) {
+    actualSize = !!(opts && opts.actualSize);
     if (!('serial' in navigator)) {
       alert('Web Serial is not supported in this browser.\nUse Chrome or Edge.');
       return;
