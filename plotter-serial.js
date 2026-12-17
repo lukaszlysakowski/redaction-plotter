@@ -476,9 +476,11 @@
     }
   }
 
-  // The current drawing, read from the page.
+  // The current drawing, read from the page. plotSVG() comes first: pages with more than one view
+  // (the two sides of a postcard, the inside and outside of Ember Days) give the one on screen
+  // there, where a bare buildSVG() would always give the same side.
   function sketchSVG() {
-    const get = getSVGFn || window.buildOptimizedSVG || window.buildSVG;
+    const get = getSVGFn || window.plotSVG || window.buildOptimizedSVG || window.buildSVG;
     return get ? get() : null;
   }
 
