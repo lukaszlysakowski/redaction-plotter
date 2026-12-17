@@ -21,6 +21,8 @@
     '12x18':  { label: '12×18"',           w: 304.8,  h: 457.2  },
     'a4':     { label: 'A4',               w: 210,    h: 297    },
     'a3':     { label: 'A3',               w: 297,    h: 420    },
+    '4x6':    { label: '4×6" card',        w: 101.6,  h: 152.4  },
+    '5x7':    { label: '5×7" card',        w: 127,    h: 177.8  },
   };
 
   const MACHINES = {
@@ -971,8 +973,12 @@
   }
 
   // opts.actualSize: plot at 1:1 from the sheet's corner instead of fitting to the paper.
+  // opts.paper / opts.machine: preselect a PAPERS / MACHINES key (the machine only while not
+  // connected, since the port was opened for the machine chosen then).
   function open(svg, opts) {
     actualSize = !!(opts && opts.actualSize);
+    if (opts && PAPERS[opts.paper] && state !== 'plotting' && state !== 'penchange') paper = opts.paper;
+    if (opts && MACHINES[opts.machine] && !port) machine = opts.machine;
     if (!('serial' in navigator)) {
       alert('Web Serial is not supported in this browser.\nUse Chrome or Edge.');
       return;
